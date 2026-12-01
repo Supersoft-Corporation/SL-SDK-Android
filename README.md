@@ -7,7 +7,9 @@ Official Android SDK for [SoftLink](https://supersoftlink.com) — a deep link m
 - 🔗 **Deep linking** — open specific screens when app is already installed
 - 📦 **Deferred deep linking** — navigate to the right screen even after fresh install
 - 🎯 **Install attribution** — track installs via Play Install Referrer
-- 📱 **Device identification** — Android ID + AppSet ID fallback
+- 📱 **Device identification** — app-generated UUID, stored locally
+- 📊 **Event tracking** — custom events and conversions
+- 🧾 **User data** — hashed email, phone and profile fields for ad platforms
 - 🔗 **Referral link generation** — create shareable dynamic links at runtime
 - ☕ **Java compatible** — works with both Kotlin and Java apps
 
@@ -32,7 +34,7 @@ dependencyResolutionManagement {
 In your app's `build.gradle`:
 ```groovy
 dependencies {
-    implementation 'com.github.Supersoft-Corporation:SL-SDK-Android:0.0.15'
+    implementation 'com.github.Supersoft-Corporation:SL-SDK-Android:0.1.0'
 }
 ```
 
@@ -165,6 +167,41 @@ SoftLink.generateReferralLink(
         return null;
     }
 );
+```
+
+## Track events
+
+```kotlin
+SoftLink.triggerEvent(
+    eventKey = "PRODUCT_PURCHASE",
+    sequence = 1,
+    metadata = mapOf("productId" to "123")
+) { ok -> }
+```
+
+Every event carries a `trigger_type`: `inorganic` when you pass `linkToken`, `indirect-inorganic` when the SDK adds the link token it remembered, and `organic` when there is no token. The SDK remembers the token of the last opened link for the duration set for your app in the SoftLink portal. Passing a `linkToken` replaces the remembered one and restarts the timer. If no duration is set, nothing is remembered.
+
+## Track conversions
+
+```kotlin
+SoftLink.trackConversion(
+    token = deepLink.token,
+    eventName = SoftLinkEventName.PURCHASE,
+    metadata = SoftLinkConversionMetadata(value = "150", currency = "SAR")
+) { ok -> }
+```
+
+## Set user data
+
+Call this after the user logs in. Email, phone and the profile keys `firstName`, `lastName`, `city`, `state`, `zip`, `country`, `gender` and `dob` are SHA256 hashed on the device. Other keys are sent as-is, so don't put sensitive data there. The advertising ID is read by the SDK itself.
+
+```kotlin
+SoftLink.setUserData(
+    context = this,
+    email = "user@example.com",
+    phone = "+923001234567",
+    userData = mapOf("firstName" to "Ali", "lastName" to "Khan")
+) { ok -> }
 ```
 
 ## SoftLinkDeepLink Properties

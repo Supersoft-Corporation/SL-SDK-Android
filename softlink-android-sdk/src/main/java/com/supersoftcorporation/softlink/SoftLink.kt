@@ -8,21 +8,19 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * SoftLink Android SDK
  *
  * Main entry point for the SoftLink deep link management SDK.
  *
- * Usage:
  * ```kotlin
  * SoftLink.init(
  *     context = this,
  *     baseUrl = "https://api.supersoftlink.com",
  *     apiKey = "sl_your_api_key",
- *     onDeepLink = { deepLink ->
- *         // handle deep link navigation
- *     }
+ *     onDeepLink = { deepLink -> /* handle navigation */ }
  * )
  * ```
  */
@@ -41,19 +39,25 @@ object SoftLink {
     // Processing guard — matches Flutter's _processingToken
     private var processingToken: String? = null
 
+    // Initial link state — matches Flutter's initialUri + _initialUriHandled
+    private var initialUri: String? = null
+    private var initialUriHandled = false
+
     private suspend fun reportAppOpenInternal(context: Context) {
         val c = client ?: return
         try {
             val deviceId = SoftLinkDeviceInfo.getDeviceId(context)
-            val deviceInfo = SoftLinkDeviceInfo.getDeviceDetails(context)
+            val info = SoftLinkDeviceInfo.getDeviceDetails(context)
             c.reportAppOpen(
                 deviceId = deviceId,
                 platform = "android",
-                osVersion = deviceInfo["os_version"],
-                deviceModel = deviceInfo["device_model"],
-                screenWidth = deviceInfo["screen_width"]?.toIntOrNull(),
-                screenHeight = deviceInfo["screen_height"]?.toIntOrNull(),
-                locale = deviceInfo["locale"]
+                osVersion = info["os_version"],
+                deviceModel = info["device_model"],
+                deviceBrand = info["device_brand"],
+                userAgent = info["user_agent"],
+                screenWidth = info["screen_width"]?.toIntOrNull(),
+                screenHeight = info["screen_height"]?.toIntOrNull(),
+                locale = info["locale"]
             )
         } catch (e: Exception) {
             Log.e(TAG, "reportAppOpen error: ${e.message}")
@@ -62,7 +66,7 @@ object SoftLink {
 
     /**
      * Initialize the SoftLink SDK.
-     * Call this in your Activity.onCreate() BEFORE handleInitialIntent()
+     * Call this in your Activity.onCreate() BEFORE handleInitialIntent().
      *
      * @param context Application or Activity context
      * @param baseUrl Your SoftLink backend URL (default: https://api.supersoftlink.com)
@@ -77,62 +81,96 @@ object SoftLink {
         apiKey: String,
         onDeepLink: ((SoftLinkDeepLink) -> Unit)? = null
     ) {
-        this.onDeepLink = onDeepLink
-        this.client = SoftLinkClient(
-            context = context.applicationContext,
+        val appContext = context.applicationContext
+        val newClient = SoftLinkClient(
+            context = appContext,
             baseUrl = baseUrl.trimEnd('/'),
             apiKey = apiKey
         )
+        this.onDeepLink = onDeepLink
+        this.client = newClient
+
+        // Fresh handler state, as Flutter creates a new handler on every init
+        lastHandledToken = null
+        lastHandledTime = 0
+        processingToken = null
+        initialUri = null
+        initialUriHandled = false
+
+        // Per-app link token duration, fetched without blocking init
+        SoftLinkLinkToken.refreshConfig(appContext, newClient, scope)
         Log.d(TAG, "SoftLink SDK initialized")
-        // Note: deferred check is triggered from handleInitialIntent
-        // if no URI is present — matches Flutter's init() flow
+
+        // GAID for ad platform signal quality (every launch, as in Flutter)
+        scope.launch(Dispatchers.IO) {
+            try {
+                val gaid = SoftLinkDeviceInfo.getGAID(appContext)
+                if (gaid != null) {
+                    newClient.setUserData(deviceId = SoftLinkDeviceInfo.getDeviceId(appContext), maid = gaid)
+                }
+            } catch (e: Exception) { }
+        }
         // Report app open for ad platform tracking
         scope.launch(Dispatchers.IO) {
-            reportAppOpenInternal(context.applicationContext)
+            reportAppOpenInternal(appContext)
         }
     }
 
     /**
      * Call this in your Activity.onCreate() AFTER SoftLink.init()
-     * to handle the initial deep link that launched the app.
-     * If no deep link URI is present, triggers deferred deep link check.
-     *
-     * @param intent The intent from onCreate()
+     * to handle the link that launched the app.
+     * Matches Flutter's init() flow for the initial link.
      */
     @JvmStatic
     fun handleInitialIntent(intent: Intent?) {
+        val c = client ?: return
+        val ctx = c.context
         val uri = intent?.data
+        initialUri = uri?.toString()
+
         if (uri != null) {
-            // Has a URI — resolve it directly, skip deferred check
-            Log.d(TAG, "handleInitialIntent: URI found: $uri")
-            resolveFromUri(uri)
-        } else {
-            // No URI — check for deferred deep link (matches Flutter's init flow)
-            Log.d(TAG, "handleInitialIntent: No URI, checking deferred...")
-            client?.let { checkDeferred(it.context) }
+            val token = extractToken(uri) ?: ""
+            val lastUri = SoftLinkStorage.getLastUri(ctx)
+
+            // Skip stale or already-handled links: a stored last link (the same or a different one)
+            // goes through the deferred check instead. Matches Flutter exactly.
+            if (lastUri != null) {
+                initialUriHandled = true
+                checkDeferred(ctx)
+                return
+            }
+
+            SoftLinkStorage.setLastUri(ctx, token)
+            initialUriHandled = true
+            handleUri(uri)
+            return
         }
+
+        // No link: check for a deferred deep link
+        checkDeferred(ctx)
     }
 
     /**
-     * Call this in your Activity.onNewIntent() to handle incoming deep links
-     * when the app is already running.
-     *
-     * @param intent The intent from onNewIntent()
+     * Call this in your Activity.onNewIntent() to handle links while the app is already running.
+     * Matches Flutter's link stream listener.
      */
     @JvmStatic
     fun handleIntent(intent: Intent?) {
+        val c = client ?: return
         val uri = intent?.data ?: return
-        Log.d(TAG, "handleIntent: URI: $uri")
-        resolveFromUri(uri)
+        Log.d(TAG, "handleIntent: $uri")
+
+        if (!initialUriHandled && initialUri != null && uri.toString() == initialUri) {
+            Log.d(TAG, "handleIntent: ignored (same as initial)")
+            return
+        }
+        val token = extractToken(uri) ?: return
+        SoftLinkStorage.setLastUri(c.context, token)
+        handleUri(uri)
     }
 
     /**
-     * Resolve a deep link by token directly.
-     * Useful for testing or manual resolution.
-     *
-     * @param token The link token
-     * @param utmSource Optional UTM source parameter
-     * @param callback Callback with resolved SoftLinkDeepLink or null
+     * Resolve a deep link by token directly. Useful for testing or manual resolution.
      */
     @JvmStatic
     @JvmOverloads
@@ -157,7 +195,7 @@ object SoftLink {
      * @param values Map of parameter values (e.g. mapOf("doctorId" to "123"))
      * @param token Optional parent dynamic link token
      * @param referrerId Optional referrer user ID for referral tracking
-     * @param callback Callback with generated URL or null on failure
+     * @param callback Callback with the generated URL or null on failure
      */
     @JvmStatic
     @JvmOverloads
@@ -168,10 +206,7 @@ object SoftLink {
         referrerId: String? = null,
         callback: SoftLinkCallback<String?>
     ) {
-        val c = client ?: run {
-            callback.onResult(null)
-            return
-        }
+        val c = client ?: run { callback.onResult(null); return }
         scope.launch(Dispatchers.IO) {
             val url = c.generateReferralLink(screenKey, values, token, referrerId)
             scope.launch(Dispatchers.Main) {
@@ -181,7 +216,38 @@ object SoftLink {
     }
 
     /**
-     * Trigger a custom event defined in SoftLink portal
+     * Track a conversion for a deep link.
+     *
+     * @param token The deep link token received in the onDeepLink callback
+     * @param eventName Name of the conversion event, e.g. [SoftLinkEventName.PURCHASE]
+     * @param metadata Optional structured metadata
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun trackConversion(
+        token: String,
+        eventName: String,
+        metadata: SoftLinkConversionMetadata? = null,
+        callback: SoftLinkCallback<Boolean>? = null
+    ) {
+        val c = client ?: run { callback?.onResult(false); return }
+        scope.launch(Dispatchers.IO) {
+            val result = c.trackConversion(token, eventName, metadata)
+            scope.launch(Dispatchers.Main) {
+                callback?.onResult(result)
+            }
+        }
+    }
+
+    /**
+     * Trigger a custom event defined in the SoftLink portal.
+     *
+     * If you pass [linkToken], the SDK also stores it, replacing any token saved before.
+     * If you don't, the SDK adds the last saved token while it is inside the duration set for
+     * this app in the SoftLink portal. With neither, no token is sent.
+     *
+     * Every event carries a `trigger_type`: `inorganic` when you passed a token,
+     * `indirect-inorganic` when the SDK added the stored token, and `organic` when there is no token.
      */
     @JvmStatic
     @JvmOverloads
@@ -194,8 +260,20 @@ object SoftLink {
         callback: SoftLinkCallback<Boolean>? = null
     ) {
         val c = client ?: run { callback?.onResult(false); return }
+        val ctx = c.context
         scope.launch(Dispatchers.IO) {
-            val result = c.triggerEvent(eventKey, linkToken, sequence, lastEventKey, metadata)
+            val passed = linkToken?.trim()
+            val token: String?
+            val triggerType: String
+            if (!passed.isNullOrEmpty()) {
+                token = passed
+                triggerType = SoftLinkTriggerType.APP_TOKEN
+                SoftLinkLinkToken.save(ctx, passed)
+            } else {
+                token = SoftLinkLinkToken.active(ctx)
+                triggerType = if (token != null) SoftLinkTriggerType.STORED_TOKEN else SoftLinkTriggerType.NO_TOKEN
+            }
+            val result = c.triggerEvent(eventKey, triggerType, token, sequence, lastEventKey, metadata)
             scope.launch(Dispatchers.Main) {
                 callback?.onResult(result)
             }
@@ -203,8 +281,9 @@ object SoftLink {
     }
 
     /**
-     * Set user data for improved ad platform signal quality
-     * Email and phone are SHA256 hashed before sending
+     * Set user data for improved ad platform signal quality.
+     * Email and phone are SHA256 hashed before sending, never in plain text.
+     * The advertising ID is read by the SDK itself.
      */
     @JvmStatic
     @JvmOverloads
@@ -214,103 +293,113 @@ object SoftLink {
         phone: String? = null,
         callback: SoftLinkCallback<Boolean>? = null
     ) {
+        setUserData(context, email, phone, null, callback)
+    }
+
+    /**
+     * Same as above, plus [userData]. The keys firstName, lastName, city, state, zip, country,
+     * gender and dob are SHA256 hashed before sending. Other keys are sent as-is, so don't put
+     * sensitive data there.
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun setUserData(
+        context: Context,
+        email: String?,
+        phone: String?,
+        userData: Map<String, Any?>?,
+        callback: SoftLinkCallback<Boolean>? = null
+    ) {
         val c = client ?: run { callback?.onResult(false); return }
+        val appContext = context.applicationContext
         scope.launch(Dispatchers.IO) {
-            val deviceId = SoftLinkDeviceInfo.getDeviceId(context)
-            val result = c.setUserData(deviceId = deviceId, email = email, phone = phone)
+            val deviceId = SoftLinkDeviceInfo.getDeviceId(appContext)
+            val maid = SoftLinkDeviceInfo.getGAID(appContext)
+            val result = c.setUserData(
+                deviceId = deviceId,
+                email = email,
+                phone = phone,
+                maid = maid,
+                userData = userData
+            )
             scope.launch(Dispatchers.Main) {
                 callback?.onResult(result)
             }
         }
     }
 
-    // Internal — resolve deep link from URI
-    // Matches Flutter's _handleUri() with full deduplication logic
-    internal fun resolveFromUri(uri: Uri) {
+    // Matches Flutter's _handleUri()
+    private fun handleUri(uri: Uri) {
+        Log.d(TAG, "handleUri: $uri")
         val token = extractToken(uri) ?: return
         val c = client ?: return
         val ctx = c.context
 
-        Log.d(TAG, "resolveFromUri: token=$token")
-
-        // Deduplicate — ignore same token within 2 seconds
-        // Matches Flutter's _lastHandledToken + _lastHandledTime check
+        // Deduplicate — ignore the same token within 2 seconds
         val now = System.currentTimeMillis()
         if (lastHandledToken == token && now - lastHandledTime < 2000) {
-            Log.d(TAG, "resolveFromUri: duplicate URI ignored: $token")
+            Log.d(TAG, "handleUri: duplicate ignored: $token")
             return
         }
         lastHandledToken = token
         lastHandledTime = now
 
-        // Prevent duplicate handling of same token via storage
-        // Matches Flutter's SoftLinkStorage.getLastUri() check
-        if (SoftLinkStorage.getLastUri(ctx) == token) {
-            Log.d(TAG, "resolveFromUri: already handled token: $token")
-            return
-        }
-        SoftLinkStorage.setLastUri(ctx, token)
-
-        // Processing guard — matches Flutter's _processingToken check
-        if (processingToken == token) {
-            Log.d(TAG, "resolveFromUri: already processing token: $token")
-            return
-        }
+        if (processingToken == token) return
         processingToken = token
 
-        // Extract utm_source from URI — matches Flutter's utmSource extraction
         val utmSource = uri.getQueryParameter("utm_source") ?: ""
 
         scope.launch(Dispatchers.IO) {
             try {
                 val deepLink = c.resolveByToken(token, utmSource = utmSource)
-                scope.launch(Dispatchers.Main) {
-                    deepLink?.let {
-                        Log.d(TAG, "resolveFromUri: resolved screen=${it.screen}")
-                        onDeepLink?.invoke(it)
-                    } ?: Log.d(TAG, "resolveFromUri: no deep link found for token=$token")
+                if (deepLink != null) {
+                    SoftLinkLinkToken.save(ctx, deepLink.token)
+                    withContext(Dispatchers.Main) {
+                        Log.d(TAG, "handleUri: resolved screen=${deepLink.screen}")
+                        onDeepLink?.invoke(deepLink)
+                    }
+                } else {
+                    Log.d(TAG, "handleUri: no deep link found for token=$token")
                 }
             } finally {
                 processingToken = null
-                SoftLinkStorage.clearLastUri(ctx)
             }
         }
     }
 
-    // Internal — check for deferred deep link on install
     // Matches Flutter's _checkDeferred()
     private fun checkDeferred(context: Context) {
         val c = client ?: return
         scope.launch(Dispatchers.IO) {
             Log.d(TAG, "checkDeferred: starting...")
-            val deviceId = SoftLinkDeviceInfo.getDeviceId(context)
             val referrer = SoftLinkInstallReferrer.getReferrer(context)
+            val deviceId = SoftLinkDeviceInfo.getDeviceId(context)
 
-            Log.d(TAG, "checkDeferred: deviceId=$deviceId referrer=$referrer")
-
-            // Get GAID before updateFingerprintDeviceId — matches Flutter's _checkDeferred()
-            val gaid = SoftLinkDeviceInfo.getGAID(context)
-            Log.d(TAG, "checkDeferred: GAID=$gaid")
+            // GAID goes with the fingerprint BEFORE resolveDeferred, so the install event carries it
+            val maid = SoftLinkDeviceInfo.getGAID(context)
 
             if (deviceId.isNotEmpty()) {
-                c.updateFingerprintDeviceId(deviceId, referrer, maid = gaid)
-            }
-
-            // Also store GAID in user data
-            if (!gaid.isNullOrEmpty()) {
-                c.setUserData(deviceId = deviceId, maid = gaid)
+                c.updateFingerprintDeviceId(
+                    deviceId,
+                    referrer,
+                    maid,
+                    SoftLinkDeviceInfo.getDeviceDetails(context)
+                )
             }
 
             val deepLink = c.resolveDeferred(deviceId = deviceId, referrer = referrer)
-            deepLink?.let {
-                Log.d(TAG, "checkDeferred: resolved screen=${it.screen}")
-                scope.launch(Dispatchers.Main) {
-                    onDeepLink?.invoke(it)
+            if (deepLink != null) {
+                SoftLinkLinkToken.save(context, deepLink.token)
+                withContext(Dispatchers.Main) {
+                    Log.d(TAG, "checkDeferred: resolved screen=${deepLink.screen}")
+                    onDeepLink?.invoke(deepLink)
                 }
-            } ?: Log.d(TAG, "checkDeferred: no deferred deep link found")
+            } else {
+                Log.d(TAG, "checkDeferred: no deferred deep link found")
+            }
         }
     }
-    // Internal — extract token from URI
+
     // Handles: https://domain.com/l/TOKEN or scheme://l/TOKEN
     private fun extractToken(uri: Uri): String? {
         val segments = uri.pathSegments
@@ -318,8 +407,7 @@ object SoftLink {
         return if (lIndex != -1 && lIndex + 1 < segments.size) {
             segments[lIndex + 1]
         } else {
-            // Fallback: last segment if no 'l' found
-            uri.pathSegments.lastOrNull()?.takeIf { it.isNotEmpty() }
+            segments.lastOrNull()?.takeIf { it.isNotEmpty() }
         }
     }
 }

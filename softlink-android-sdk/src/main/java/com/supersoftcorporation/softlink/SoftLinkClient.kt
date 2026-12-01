@@ -2,11 +2,14 @@ package com.supersoftcorporation.softlink
 
 import android.content.Context
 import android.util.Log
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 internal class SoftLinkClient(
@@ -16,7 +19,7 @@ internal class SoftLinkClient(
 ) {
 
     private val TAG = "SoftLinkClient"
-    private val SDK_VERSION = "0.0.17"
+    private val SDK_VERSION = "0.1.0"
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -26,122 +29,133 @@ internal class SoftLinkClient(
 
     private val JSON = "application/json; charset=utf-8".toMediaType()
 
-    /**
-     * Resolve a deep link by token (when app opens via deep link)
-     * Matches Flutter's resolveToken()
-     */
+    private val DETAIL_KEYS = listOf(
+        "platform", "os_version", "device_model", "device_brand",
+        "screen_width", "screen_height", "locale", "user_agent"
+    )
+
+    // Keys the SDK hashes (SHA-256, trimmed + lowercased) before sending.
+    // Matching ignores case and underscores: first_name, firstName and FIRSTNAME all work.
+    private val HASHED_USER_DATA_KEYS = mapOf(
+        "firstname" to "firstName",
+        "lastname" to "lastName",
+        "city" to "city",
+        "state" to "state",
+        "zip" to "zip",
+        "country" to "country",
+        "gender" to "gender",
+        "dob" to "dob"
+    )
+
+    private data class Reply(val code: Int, val body: String?)
+
+    private fun execute(request: Request, client: OkHttpClient = httpClient): Reply =
+        client.newCall(request).execute().use { Reply(it.code, it.body?.string()) }
+
+    // <baseUrl>/<segments> with properly encoded query parameters
+    private fun buildUrl(vararg segments: String, query: Map<String, String> = emptyMap()): HttpUrl {
+        val builder = baseUrl.toHttpUrl().newBuilder()
+        segments.forEach { builder.addPathSegment(it) }
+        query.forEach { (k, v) -> builder.addQueryParameter(k, v) }
+        return builder.build()
+    }
+
+    /** Resolve a deep link by token (app opened via a link). Matches Flutter's resolveToken(). */
     suspend fun resolveByToken(token: String, utmSource: String = ""): SoftLinkDeepLink? {
         return try {
-            val fingerprint = SoftLinkDeviceInfo.getDeviceFingerprint(context)
-            val queryParams = mutableMapOf<String, String>()
-            queryParams.putAll(fingerprint)
-            if (utmSource.isNotEmpty()) queryParams["utm_source"] = utmSource
-            val urlBuilder = StringBuilder("$baseUrl/api/links/token/$token?")
-            Log.d(TAG, "resolveByToken URL: ${urlBuilder.toString()}")
-            queryParams.entries.forEachIndexed { index, entry ->
-                if (index > 0) urlBuilder.append("&")
-                urlBuilder.append("${entry.key}=${entry.value}")
-            }
-
+            val query = SoftLinkDeviceInfo.getDeviceFingerprint(context).toMutableMap()
+            if (utmSource.isNotEmpty()) query["utm_source"] = utmSource
             val request = Request.Builder()
-                .url(urlBuilder.toString())
+                .url(buildUrl("api", "links", "token", token, query = query))
+                .header("X-API-Key", apiKey)
                 .get()
                 .build()
-
-            val response = httpClient.newCall(request).execute()
-            if (response.code != 200) return null
-            val body = response.body?.string() ?: return null
-            val json = JSONObject(body)
-
-            if (json.optBoolean("found", false)) {
-                // SoftLinkDeepLink(
-                //     token = json.optString("token", token),
-                //     screen = json.optString("screen", ""),
-                //     params = parseParams(json.optJSONObject("params")),
-                //     linkType = json.optString("link_type", "static")
-                // )
-                SoftLinkDeepLink.fromJson(json)
-            } else null
+            val reply = execute(request)
+            if (reply.code != 200) return null
+            val json = JSONObject(reply.body ?: return null)
+            if (json.optBoolean("found", false)) SoftLinkDeepLink.fromJson(json) else null
         } catch (e: Exception) {
             Log.e(TAG, "resolveByToken error: ${e.message}")
-            Log.e(TAG, "resolveByToken exception: ${e.javaClass.simpleName}")
-            Log.e(TAG, "resolveByToken stack: ${e.stackTraceToString()}")
             null
         }
     }
 
-    /**
-     * Resolve deferred deep link (called on first install)
-     * Matches Flutter's resolveDeferred()
-     */
+    /** Resolve a deferred deep link (first launch after install). Matches Flutter's resolveDeferred(). */
     suspend fun resolveDeferred(deviceId: String, referrer: String?): SoftLinkDeepLink? {
         return try {
-            // Include full fingerprint — matches Flutter's approach
-            val fingerprint = SoftLinkDeviceInfo.getDeviceFingerprint(context)
-            val queryParams = mutableMapOf<String, String>()
-            queryParams.putAll(fingerprint)
-            if (!referrer.isNullOrEmpty()) queryParams["referrer"] = referrer
-            if (deviceId.isNotEmpty()) queryParams["device_id"] = deviceId
-
-            val urlBuilder = StringBuilder("$baseUrl/api/links/resolve?")
-            queryParams.entries.forEachIndexed { index, entry ->
-                if (index > 0) urlBuilder.append("&")
-                urlBuilder.append("${entry.key}=${entry.value}")
-            }
+            val query = SoftLinkDeviceInfo.getDeviceFingerprint(context).toMutableMap()
+            if (!referrer.isNullOrEmpty()) query["referrer"] = referrer
+            if (deviceId.isNotEmpty()) query["device_id"] = deviceId
 
             val request = Request.Builder()
-                .url(urlBuilder.toString())
+                .url(buildUrl("api", "links", "resolve", query = query))
                 .header("User-Agent", "SoftLink-Android-SDK/$SDK_VERSION")
                 .get()
                 .build()
-
-            val response = httpClient.newCall(request).execute()
-            if (response.code != 200) return null
-            val body = response.body?.string() ?: return null
-            val json = JSONObject(body)
-
-            if (json.optBoolean("found", false)) {
-                // SoftLinkDeepLink(
-                //     token = json.optString("token", ""),
-                //     screen = json.optString("screen", ""),
-                //     params = parseParams(json.optJSONObject("params")),
-                //     linkType = json.optString("link_type", "static")
-                // )
-                SoftLinkDeepLink.fromJson(json)
-            } else null
+            val reply = execute(request)
+            if (reply.code != 200) return null
+            val json = JSONObject(reply.body ?: return null)
+            if (json.optBoolean("found", false)) SoftLinkDeepLink.fromJson(json) else null
         } catch (e: Exception) {
             Log.e(TAG, "resolveDeferred error: ${e.message}")
             null
         }
     }
 
-    /**
-     * Update fingerprint with device ID (for improved deferred deep link matching)
-     * Matches Flutter's updateFingerprintDeviceId()
-     */
-    suspend fun updateFingerprintDeviceId(deviceId: String, referrer: String?) {
+    /** Update the fingerprint with device ID, MAID and device details. Matches Flutter's updateFingerprintDeviceId(). */
+    suspend fun updateFingerprintDeviceId(
+        deviceId: String,
+        referrer: String?,
+        maid: String? = null,
+        details: Map<String, String> = emptyMap()
+    ) {
         try {
             val body = JSONObject().apply {
                 put("device_id", deviceId)
                 if (!referrer.isNullOrEmpty()) put("referrer", referrer)
+                if (!maid.isNullOrEmpty()) put("maid", maid)
+                DETAIL_KEYS.forEach { key ->
+                    val value = details[key] ?: return@forEach
+                    if (key == "screen_width" || key == "screen_height") {
+                        value.toIntOrNull()?.let { put(key, it) }
+                    } else {
+                        put(key, value)
+                    }
+                }
             }
-
             val request = Request.Builder()
-                .url("$baseUrl/api/links/fingerprint/update")
-                .header("User-Agent", "SoftLink-Android-SDK/0.1.0")
+                .url(buildUrl("api", "links", "fingerprint", "update"))
+                .header("User-Agent", "SoftLink-Android-SDK/$SDK_VERSION")
                 .post(body.toString().toRequestBody(JSON))
                 .build()
-
-            httpClient.newCall(request).execute()
+            execute(request)
         } catch (e: Exception) {
-            // Silent fail — non-critical — matches Flutter's catch (_) {}
+            // Silent fail — non-critical, matches Flutter
         }
     }
 
-    /**
-     * Generate a referral/runtime link
-     * Matches Flutter's generateReferralLink()
-     */
+    /** Per-app SDK settings from the portal. Returns null if the request fails. */
+    suspend fun fetchConfig(): JSONObject? {
+        return try {
+            val shortClient = httpClient.newBuilder()
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(5, TimeUnit.SECONDS)
+                .build()
+            val request = Request.Builder()
+                .url(buildUrl("api", "sdk", "config"))
+                .header("X-API-Key", apiKey)
+                .get()
+                .build()
+            val reply = execute(request, shortClient)
+            if (reply.code != 200) return null
+            JSONObject(reply.body ?: return null)
+        } catch (e: Exception) {
+            Log.e(TAG, "fetchConfig error: ${e.message}")
+            null
+        }
+    }
+
+    /** Generate a referral/runtime link. Matches Flutter's generateReferralLink(). */
     suspend fun generateReferralLink(
         screenKey: String,
         values: Map<String, String>,
@@ -157,152 +171,175 @@ internal class SoftLinkClient(
                 put("screen", screenKey)
                 put("values", valuesJson)
             }
-
-            val urlSuffix = if (token != null) "?token=$token" else ""
+            val query = if (token != null) mapOf("token" to token) else emptyMap()
             val request = Request.Builder()
-                .url("$baseUrl/api/runtime/link$urlSuffix")
+                .url(buildUrl("api", "runtime", "link", query = query))
                 .header("X-API-Key", apiKey)
-                .header("Content-Type", "application/json")
                 .post(body.toString().toRequestBody(JSON))
                 .build()
-
-            val response = httpClient.newCall(request).execute()
-            // Accept both 200 and 201 — matches Flutter's statusCode check
-            if (response.code != 200 && response.code != 201) return null
-            val responseBody = response.body?.string() ?: return null
-            val json = JSONObject(responseBody)
-            json.optString("url").takeIf { it.isNotEmpty() }
+            val reply = execute(request)
+            if (reply.code != 200 && reply.code != 201) return null
+            JSONObject(reply.body ?: return null).optString("url").takeIf { it.isNotEmpty() }
         } catch (e: Exception) {
             Log.e(TAG, "generateReferralLink error: ${e.message}")
             null
         }
     }
 
-    /**
- * Update fingerprint with device ID and MAID
- * Matches Flutter's updateFingerprintDeviceId()
- */
-suspend fun updateFingerprintDeviceId(deviceId: String, referrer: String?, maid: String? = null) {
-    try {
-        val body = JSONObject().apply {
-            put("device_id", deviceId)
-            if (!referrer.isNullOrEmpty()) put("referrer", referrer)
-            if (!maid.isNullOrEmpty()) put("maid", maid)
-        }
-        val request = Request.Builder()
-            .url("$baseUrl/api/links/fingerprint/update")
-            .header("User-Agent", "SoftLink-Android-SDK/0.1.0")
-            .post(body.toString().toRequestBody(JSON))
-            .build()
-        httpClient.newCall(request).execute()
-    } catch (e: Exception) { }
-}
+    /** Set user data for ad platform signal quality. Matches Flutter's setUserData(). */
+    suspend fun setUserData(
+        deviceId: String,
+        email: String? = null,
+        phone: String? = null,
+        maid: String? = null,
+        userData: Map<String, Any?>? = null
+    ): Boolean {
+        return try {
+            val hashedEmail = email?.takeIf { it.isNotEmpty() }?.let { sha256(it.lowercase().trim()) }
+            val hashedPhone = phone?.takeIf { it.isNotEmpty() }?.let { raw ->
+                // Ad platforms expect digits only, with country code (no '+', spaces or dashes)
+                var digits = raw.replace(Regex("\\D"), "")
+                if (digits.startsWith("00")) digits = digits.substring(2)
+                if (digits.isNotEmpty()) sha256(digits) else null
+            }
+            val cleanedMaid = SoftLinkDeviceInfo.cleanMaid(maid)
+            val extra = buildUserData(userData)
 
-/**
- * Set user data for improved ad platform signal quality
- * Matches Flutter's setUserData()
- */
-suspend fun setUserData(deviceId: String, email: String? = null, phone: String? = null, maid: String? = null): Boolean {
-    return try {
-        val hashedEmail = email?.lowercase()?.trim()?.let { sha256(it) }
-        val hashedPhone = phone?.replace(Regex("[\\s\\-()]"), "")?.let { sha256(it) }
-
-        val body = JSONObject().apply {
-            put("device_id", deviceId)
-            if (hashedEmail != null) put("hashed_email", hashedEmail)
-            if (hashedPhone != null) put("hashed_phone", hashedPhone)
-            if (!maid.isNullOrEmpty()) put("maid", maid)
+            val body = JSONObject().apply {
+                put("device_id", deviceId)
+                if (hashedEmail != null) put("hashed_email", hashedEmail)
+                if (hashedPhone != null) put("hashed_phone", hashedPhone)
+                if (cleanedMaid != null) put("maid", cleanedMaid)
+                if (extra.length() > 0) put("user_data", extra)
+            }
+            val request = Request.Builder()
+                .url(buildUrl("api", "links", "user-data"))
+                .post(body.toString().toRequestBody(JSON))
+                .build()
+            val reply = execute(request)
+            reply.code == 200 || reply.code == 201
+        } catch (e: Exception) {
+            Log.e(TAG, "setUserData error: ${e.message}")
+            false
         }
-        val request = Request.Builder()
-            .url("$baseUrl/api/links/user-data")
-            .header("Content-Type", "application/json")
-            .post(body.toString().toRequestBody(JSON))
-            .build()
-        val response = httpClient.newCall(request).execute()
-        response.code == 200 || response.code == 201
-    } catch (e: Exception) {
-        Log.e(TAG, "setUserData error: ${e.message}")
-        false
     }
-}
 
-/**
- * Report app open for ad platform tracking
- * Matches Flutter's reportAppOpen()
- */
-suspend fun reportAppOpen(
-    deviceId: String,
-    platform: String,
-    osVersion: String? = null,
-    deviceModel: String? = null,
-    screenWidth: Int? = null,
-    screenHeight: Int? = null,
-    locale: String? = null
-): Boolean {
-    return try {
-        val body = JSONObject().apply {
-            put("device_id", deviceId)
-            put("platform", platform)
-            if (osVersion != null) put("os_version", osVersion)
-            if (deviceModel != null) put("device_model", deviceModel)
-            if (screenWidth != null) put("screen_width", screenWidth)
-            if (screenHeight != null) put("screen_height", screenHeight)
-            if (locale != null) put("locale", locale)
-        }
-        val request = Request.Builder()
-            .url("$baseUrl/api/links/app-open")
-            .header("X-API-Key", apiKey)
-            .header("Content-Type", "application/json")
-            .post(body.toString().toRequestBody(JSON))
-            .build()
-        val response = httpClient.newCall(request).execute()
-        response.code == 200 || response.code == 201
-    } catch (e: Exception) {
-        Log.e(TAG, "reportAppOpen error: ${e.message}")
-        false
-    }
-}
-
-/**
- * Trigger a custom event defined in SoftLink portal
- * Matches Flutter's triggerEvent()
- */
-suspend fun triggerEvent(
-    eventKey: String,
-    linkToken: String? = null,
-    sequence: Int? = null,
-    lastEventKey: String? = null,
-    metadata: Map<String, Any>? = null
-): Boolean {
-    return try {
-        val body = JSONObject().apply {
-            put("event_key", eventKey)
-            if (!linkToken.isNullOrEmpty()) put("link_token", linkToken)
-            if (sequence != null) put("sequence", sequence)
-            if (!lastEventKey.isNullOrEmpty()) put("last_event_key", lastEventKey)
-            if (metadata != null) {
-                val metaJson = JSONObject()
-                metadata.forEach { (k, v) -> metaJson.put(k, v) }
-                put("metadata", metaJson)
-                put("platform", "android")
+    private fun buildUserData(input: Map<String, Any?>?): JSONObject {
+        val out = JSONObject()
+        if (input == null) return out
+        input.forEach { (key, value) ->
+            if (value == null) return@forEach
+            val canonical = HASHED_USER_DATA_KEYS[key.lowercase().replace("_", "")]
+            if (canonical != null) {
+                val text = value.toString().trim().lowercase()
+                if (text.isNotEmpty()) out.put(canonical, sha256(text))
+            } else {
+                if (value is String && value.trim().isEmpty()) return@forEach
+                out.put(key, JSONObject.wrap(value))
             }
         }
-        val request = Request.Builder()
-            .url("$baseUrl/api/events/trigger")
-            .header("X-API-Key", apiKey)
-            .header("Content-Type", "application/json")
-            .post(body.toString().toRequestBody(JSON))
-            .build()
-        val response = httpClient.newCall(request).execute()
-        response.code == 200 || response.code == 201
-    } catch (e: Exception) {
-        Log.e(TAG, "triggerEvent error: ${e.message}")
-        false
+        return out
     }
-}
 
-private fun sha256(input: String): String {
-    val bytes = java.security.MessageDigest.getInstance("SHA-256").digest(input.toByteArray())
-    return bytes.joinToString("") { "%02x".format(it) }
-}
+    /** Report an app open for ad platform tracking. Matches Flutter's reportAppOpen(). */
+    suspend fun reportAppOpen(
+        deviceId: String,
+        platform: String,
+        osVersion: String? = null,
+        deviceModel: String? = null,
+        deviceBrand: String? = null,
+        userAgent: String? = null,
+        screenWidth: Int? = null,
+        screenHeight: Int? = null,
+        locale: String? = null
+    ): Boolean {
+        return try {
+            val body = JSONObject().apply {
+                put("device_id", deviceId)
+                put("platform", platform)
+                if (osVersion != null) put("os_version", osVersion)
+                if (deviceModel != null) put("device_model", deviceModel)
+                if (deviceBrand != null) put("device_brand", deviceBrand)
+                if (userAgent != null) put("user_agent", userAgent)
+                if (screenWidth != null) put("screen_width", screenWidth)
+                if (screenHeight != null) put("screen_height", screenHeight)
+                if (locale != null) put("locale", locale)
+            }
+            val request = Request.Builder()
+                .url(buildUrl("api", "links", "app-open"))
+                .header("X-API-Key", apiKey)
+                .post(body.toString().toRequestBody(JSON))
+                .build()
+            val reply = execute(request)
+            reply.code == 200 || reply.code == 201
+        } catch (e: Exception) {
+            Log.e(TAG, "reportAppOpen error: ${e.message}")
+            false
+        }
+    }
+
+    /** Track a conversion for a link. Matches Flutter's trackConversion(). */
+    suspend fun trackConversion(
+        token: String,
+        eventName: String,
+        metadata: SoftLinkConversionMetadata? = null
+    ): Boolean {
+        return try {
+            val body = JSONObject().apply {
+                put("event_name", eventName)
+                if (metadata != null) put("metadata", metadata.toJson())
+            }
+            val request = Request.Builder()
+                .url(buildUrl("api", "links", token, "conversion"))
+                .header("X-API-Key", apiKey)
+                .post(body.toString().toRequestBody(JSON))
+                .build()
+            val reply = execute(request)
+            reply.code == 200 || reply.code == 201
+        } catch (e: Exception) {
+            Log.e(TAG, "trackConversion error: ${e.message}")
+            false
+        }
+    }
+
+    /** Trigger a custom event defined in the SoftLink portal. Matches Flutter's triggerEvent(). */
+    suspend fun triggerEvent(
+        eventKey: String,
+        triggerType: String,
+        linkToken: String? = null,
+        sequence: Int? = null,
+        lastEventKey: String? = null,
+        metadata: Map<String, Any>? = null
+    ): Boolean {
+        return try {
+            val body = JSONObject().apply {
+                put("event_key", eventKey)
+                put("trigger_type", triggerType)
+                if (!linkToken.isNullOrEmpty()) put("link_token", linkToken)
+                if (sequence != null) put("sequence", sequence)
+                if (!lastEventKey.isNullOrEmpty()) put("last_event_key", lastEventKey)
+                if (metadata != null) {
+                    val metaJson = JSONObject()
+                    metadata.forEach { (k, v) -> metaJson.put(k, JSONObject.wrap(v)) }
+                    put("metadata", metaJson)
+                }
+                put("platform", "android")
+            }
+            val request = Request.Builder()
+                .url(buildUrl("api", "events", "trigger"))
+                .header("X-API-Key", apiKey)
+                .post(body.toString().toRequestBody(JSON))
+                .build()
+            val reply = execute(request)
+            reply.code == 200 || reply.code == 201
+        } catch (e: Exception) {
+            Log.e(TAG, "triggerEvent error: ${e.message}")
+            false
+        }
+    }
+
+    private fun sha256(input: String): String {
+        val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
 }
