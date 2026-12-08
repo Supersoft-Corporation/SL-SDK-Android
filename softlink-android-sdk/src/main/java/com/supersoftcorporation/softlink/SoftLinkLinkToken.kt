@@ -33,17 +33,15 @@ internal object SoftLinkLinkToken {
         } catch (e: Exception) { }
     }
 
-    /** Waits for the setting only when it has never been fetched on this device. */
+    /** Waits for a config fetch in progress, if any, then reads the cached value. */
     private suspend fun hours(context: Context): Int {
-        var hours = SoftLinkStorage.getLinkTokenHours(context)
         val pending = pendingConfig
-        if (hours == null && pending != null) {
+        if (pending != null) {
             try {
                 withTimeoutOrNull(3000) { pending.await() }
             } catch (e: Exception) { }
-            hours = SoftLinkStorage.getLinkTokenHours(context)
         }
-        return hours ?: 0
+        return SoftLinkStorage.getLinkTokenHours(context) ?: 0
     }
 
     /** Saves [token] and restarts the timer. Does nothing when no duration is set. */

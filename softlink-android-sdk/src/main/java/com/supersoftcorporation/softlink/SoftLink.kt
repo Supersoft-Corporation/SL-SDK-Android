@@ -29,7 +29,7 @@ object SoftLink {
     private const val TAG = "SoftLink"
 
     private var client: SoftLinkClient? = null
-    private var onDeepLink: ((SoftLinkDeepLink) -> Unit)? = null
+    private var onDeepLink: OnSoftLinkDeepLink? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     // Deduplication state — matches Flutter's _lastHandledToken + _lastHandledTime
@@ -79,7 +79,7 @@ object SoftLink {
         context: Context,
         baseUrl: String = "https://api.supersoftlink.com",
         apiKey: String,
-        onDeepLink: ((SoftLinkDeepLink) -> Unit)? = null
+        onDeepLink: OnSoftLinkDeepLink? = null
     ) {
         val appContext = context.applicationContext
         val newClient = SoftLinkClient(
@@ -130,16 +130,6 @@ object SoftLink {
 
         if (uri != null) {
             val token = extractToken(uri) ?: ""
-            val lastUri = SoftLinkStorage.getLastUri(ctx)
-
-            // Skip stale or already-handled links: a stored last link (the same or a different one)
-            // goes through the deferred check instead. Matches Flutter exactly.
-            if (lastUri != null) {
-                initialUriHandled = true
-                checkDeferred(ctx)
-                return
-            }
-
             SoftLinkStorage.setLastUri(ctx, token)
             initialUriHandled = true
             handleUri(uri)
@@ -367,7 +357,7 @@ object SoftLink {
         }
     }
 
-    // Matches Flutter's _checkDeferred()
+
     private fun checkDeferred(context: Context) {
         val c = client ?: return
         scope.launch(Dispatchers.IO) {
@@ -396,6 +386,9 @@ object SoftLink {
                 }
             } else {
                 Log.d(TAG, "checkDeferred: no deferred deep link found")
+                withContext(Dispatchers.Main) {
+                    onDeepLink?.invoke(null)
+                }
             }
         }
     }
