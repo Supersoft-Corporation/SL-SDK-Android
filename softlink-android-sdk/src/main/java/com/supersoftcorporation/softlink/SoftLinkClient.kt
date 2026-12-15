@@ -61,7 +61,7 @@ internal class SoftLinkClient(
     }
 
     /** Resolve a deep link by token (app opened via a link). Matches Flutter's resolveToken(). */
-    suspend fun resolveByToken(token: String, utmSource: String = ""): SoftLinkDeepLink? {
+     fun resolveByToken(token: String, utmSource: String = ""): SoftLinkDeepLink? {
         return try {
             val query = SoftLinkDeviceInfo.getDeviceFingerprint(context).toMutableMap()
             if (utmSource.isNotEmpty()) query["utm_source"] = utmSource
@@ -81,7 +81,7 @@ internal class SoftLinkClient(
     }
 
     /** Resolve a deferred deep link (first launch after install). Matches Flutter's resolveDeferred(). */
-    suspend fun resolveDeferred(deviceId: String, referrer: String?): SoftLinkDeepLink? {
+     fun resolveDeferred(deviceId: String, referrer: String?): SoftLinkDeepLink? {
         return try {
             val query = SoftLinkDeviceInfo.getDeviceFingerprint(context).toMutableMap()
             if (!referrer.isNullOrEmpty()) query["referrer"] = referrer
@@ -103,7 +103,7 @@ internal class SoftLinkClient(
     }
 
     /** Update the fingerprint with device ID, MAID and device details. Matches Flutter's updateFingerprintDeviceId(). */
-    suspend fun updateFingerprintDeviceId(
+    fun updateFingerprintDeviceId(
         deviceId: String,
         referrer: String?,
         maid: String? = null,
@@ -135,7 +135,7 @@ internal class SoftLinkClient(
     }
 
     /** Per-app SDK settings from the portal. Returns null if the request fails. */
-    suspend fun fetchConfig(): JSONObject? {
+     fun fetchConfig(): JSONObject? {
         return try {
             val shortClient = httpClient.newBuilder()
                 .connectTimeout(5, TimeUnit.SECONDS)
@@ -156,7 +156,7 @@ internal class SoftLinkClient(
     }
 
     /** Generate a referral/runtime link. Matches Flutter's generateReferralLink(). */
-    suspend fun generateReferralLink(
+     fun generateReferralLink(
         screenKey: String,
         values: Map<String, String>,
         token: String?,
@@ -187,7 +187,7 @@ internal class SoftLinkClient(
     }
 
     /** Set user data for ad platform signal quality. Matches Flutter's setUserData(). */
-    suspend fun setUserData(
+     fun setUserData(
         deviceId: String,
         email: String? = null,
         phone: String? = null,
@@ -242,7 +242,7 @@ internal class SoftLinkClient(
     }
 
     /** Report an app open for ad platform tracking. Matches Flutter's reportAppOpen(). */
-    suspend fun reportAppOpen(
+    fun reportAppOpen(
         deviceId: String,
         platform: String,
         osVersion: String? = null,
@@ -279,7 +279,7 @@ internal class SoftLinkClient(
     }
 
     /** Track a conversion for a link. Matches Flutter's trackConversion(). */
-    suspend fun trackConversion(
+    fun trackConversion(
         token: String,
         eventName: String,
         metadata: SoftLinkConversionMetadata? = null
@@ -303,15 +303,17 @@ internal class SoftLinkClient(
     }
 
     /** Trigger a custom event defined in the SoftLink portal. Matches Flutter's triggerEvent(). */
-    suspend fun triggerEvent(
+    fun triggerEvent(
         eventKey: String,
         triggerType: String,
         linkToken: String? = null,
         sequence: Int? = null,
         lastEventKey: String? = null,
-        metadata: Map<String, Any>? = null
+        metadata: Map<String, Any>? = null,
+        mode: SoftLinkEventsMode? = null
     ): Boolean {
         return try {
+            val resolvedMode = mode ?: SoftLinkEventsMode.LIVE
             val body = JSONObject().apply {
                 put("event_key", eventKey)
                 put("trigger_type", triggerType)
@@ -323,6 +325,7 @@ internal class SoftLinkClient(
                     metadata.forEach { (k, v) -> metaJson.put(k, JSONObject.wrap(v)) }
                     put("metadata", metaJson)
                 }
+                put("mode", if (resolvedMode == SoftLinkEventsMode.TEST) "test" else "live")
                 put("platform", "android")
             }
             val request = Request.Builder()

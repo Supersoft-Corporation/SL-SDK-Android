@@ -24,7 +24,7 @@ internal object SoftLinkLinkToken {
         pendingConfig = scope.async(Dispatchers.IO) { fetch(context, client) }
     }
 
-    private suspend fun fetch(context: Context, client: SoftLinkClient) {
+    private fun fetch(context: Context, client: SoftLinkClient) {
         try {
             val config = client.fetchConfig() ?: return // request failed: keep what is cached
             val hours = config.optInt("link_token_retention_hours", 0)

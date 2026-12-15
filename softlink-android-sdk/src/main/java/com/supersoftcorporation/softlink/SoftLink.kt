@@ -238,6 +238,11 @@ object SoftLink {
      *
      * Every event carries a `trigger_type`: `inorganic` when you passed a token,
      * `indirect-inorganic` when the SDK added the stored token, and `organic` when there is no token.
+     *
+     * Pass [mode] as [SoftLinkEventsMode.TEST] to record this trigger as a QA/test action —
+     * excluded from live analytics and quota, capped at the last 100 most recent per event, and
+     * auto-deleted after 3 days. Omit it (or pass [SoftLinkEventsMode.LIVE]) and the trigger is
+     * recorded as live, exactly as before this existed.
      */
     @JvmStatic
     @JvmOverloads
@@ -247,6 +252,7 @@ object SoftLink {
         sequence: Int? = null,
         lastEventKey: String? = null,
         metadata: Map<String, Any>? = null,
+        mode: SoftLinkEventsMode? = null,
         callback: SoftLinkCallback<Boolean>? = null
     ) {
         val c = client ?: run { callback?.onResult(false); return }
@@ -263,7 +269,7 @@ object SoftLink {
                 token = SoftLinkLinkToken.active(ctx)
                 triggerType = if (token != null) SoftLinkTriggerType.STORED_TOKEN else SoftLinkTriggerType.NO_TOKEN
             }
-            val result = c.triggerEvent(eventKey, triggerType, token, sequence, lastEventKey, metadata)
+            val result = c.triggerEvent(eventKey, triggerType, token, sequence, lastEventKey, metadata, mode)
             scope.launch(Dispatchers.Main) {
                 callback?.onResult(result)
             }

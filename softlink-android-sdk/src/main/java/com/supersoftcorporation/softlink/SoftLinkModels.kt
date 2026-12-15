@@ -47,3 +47,13 @@ data class SoftLinkConversionMetadata @JvmOverloads constructor(
         extra?.forEach { (k, v) -> put(k, v) }
     }
 }
+
+/**
+ * Marks an event trigger as a real user action (`live`, the default) or a
+ * QA/test action (`test`). Test-mode triggers are excluded from the portal's
+ * live analytics, don't count against the company's trigger quota, and are
+ * auto-deleted after 3 days (capped at the last 100 per event). Omit this
+ * parameter entirely and the trigger is recorded as `live`, exactly as before
+ * this existed.
+ */
+enum class SoftLinkEventsMode { TEST, LIVE }
